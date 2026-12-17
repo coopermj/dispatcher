@@ -139,7 +139,7 @@ def abandon_stale_pending(days, tracking_files=None, now=None):
             continue
         changed = False
         for entry in data.values():
-            if entry.get("remarkable_uploaded") or entry.get("remarkable_expired"):
+            if entry.get("web_duplicate") or entry.get("remarkable_uploaded") or entry.get("remarkable_expired"):
                 continue
             if not entry_is_stale(entry, days, now=now):
                 continue
@@ -207,7 +207,9 @@ def playwright_cache_dir():
     import os
     import sys
     override = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
-    if override and override != "0":
+    if override == "0":
+        return None  # Package-local browsers. Never touch the shared cache.
+    if override:
         return Path(override).expanduser()
     if sys.platform == "darwin":
         return Path.home() / "Library" / "Caches" / "ms-playwright"
@@ -230,28 +232,47 @@ def run_playwright_prune(cache_dir=None, browsers_json=None):
 
     Each upgrade installs new <browser>-<revision> dirs and leaves the old ones
     (hundreds of MB each) unless `playwright install` happens to garbage-collect
-    them. Keep exactly the revisions named in the package's browsers.json; if that
-    manifest can't be read, delete nothing. Returns the names removed; never raises.
+    them. Protect revisions from every registered install in the shared cache.
+    If a manifest can't be read, delete nothing. Returns the names removed.
     """
     import shutil
     cache_dir = Path(cache_dir) if cache_dir is not None else playwright_cache_dir()
     browsers_json = Path(browsers_json) if browsers_json is not None else playwright_browsers_json()
-    if not cache_dir.is_dir() or not browsers_json or not browsers_json.is_file():
+    if not cache_dir or not cache_dir.is_dir() or not browsers_json or not browsers_json.is_file():
         return []
     try:
-        manifest = json.loads(browsers_json.read_text())
-        keep = {f"{b['name'].replace('-', '_')}-{b['revision']}" for b in manifest["browsers"]}
-    except (OSError, ValueError, KeyError, TypeError) as e:
-        print(f"   ⚠️ could not read Playwright manifest {browsers_json}: {e} — not pruning")
-        return []
-    if not keep:
+        manifests = {browsers_json}
+        links = cache_dir / ".links"
+        if links.is_dir():
+            for link in links.iterdir():
+                package = Path(link.read_text().strip())
+                if not package.is_absolute():
+                    return []
+                if package.is_dir():
+                    manifests.add(package / "browsers.json")
+        keep = set()
+        families = set()
+        for manifest in manifests:
+            browsers = json.loads(manifest.read_text())["browsers"]
+            if not browsers:
+                return []
+            for browser in browsers:
+                name = browser["name"].replace("-", "_")
+                families.add(name)
+                revisions = [browser["revision"], *browser.get("revisionOverrides", {}).values()]
+                for revision in revisions:
+                    if not str(revision).isdigit():
+                        return []
+                    keep.add(f"{name}-{revision}")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        print(f"   ⚠️ could not read Playwright registrations: {e} — not pruning")
         return []
     removed = []
     freed = 0
     for d in sorted(cache_dir.iterdir()):
         if not d.is_dir() or d.name.startswith(".") or d.name in keep:
             continue
-        if not _PW_BUILD_DIR_RE.match(d.name):
+        if d.is_symlink() or not _PW_BUILD_DIR_RE.fullmatch(d.name) or d.name.rsplit("-", 1)[0] not in families:
             continue  # not a Playwright build dir — leave it alone
         try:
             size = sum(f.stat().st_size for f in d.rglob("*") if f.is_file())

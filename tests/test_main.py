@@ -692,3 +692,44 @@ async def test_email_mode_search_error_is_scan_failure(mock_converter):
          patch('main.alert_on_failures'):
         assert await mock_converter.process_content(upload_to_remarkable=False) is False
     assert any(f["category"] == "scan" for f in mock_converter.failures)
+
+
+async def test_handled_email_failure_fails_run_even_with_successful_website(monkeypatch):
+    import main
+    monkeypatch.setattr(sys, "argv", ["main.py"])
+    website = MagicMock()
+    website.process_content = AsyncMock(return_value=True)
+    monkeypatch.setattr(main, "DispatchConverter", lambda: website)
+    with patch("email_converter.AuthManager") as auth, patch("email_converter.BrowserManager") as browser, \
+         patch("email_converter.TrackingManager"), patch("email_converter.ReMarkableManager"), \
+         patch("email_converter.alert_on_failures") as alert:
+        auth.return_value.authenticate_google.return_value = False
+        browser.return_value.close_browser_session = AsyncMock()
+        assert await main.main() == main.EXIT_FAILURE_ALERTED
+        assert alert.call_args.args[0][0]["category"] == "auth"
+        website.process_content.assert_awaited_once()
+
+
+async def test_recorded_conversion_failure_fails_website_stage(mock_converter):
+    ctx = _content_run(mock_converter)
+    for c in ctx:
+        c.start()
+    try:
+        mock_converter.process_items_parallel.side_effect = lambda items: mock_converter.failures.append(
+            {"category": "conversion", "item": "S", "detail": "PDF failed"})
+        assert await mock_converter.process_content(upload_to_remarkable=False) is False
+    finally:
+        for c in ctx:
+            c.stop()
+
+
+@pytest.mark.parametrize("available,result,expected", [
+    (False, (0, 0), 1), (True, (2, 1), 1), (True, (2, 2), 0)])
+async def test_retry_uploads_cli_reports_outcome(monkeypatch, available, result, expected):
+    import main
+    converter = MagicMock()
+    converter.remarkable_manager.is_available.return_value = available
+    converter.retry_failed_uploads.return_value = result
+    monkeypatch.setattr(main, "DispatchConverter", lambda: converter)
+    monkeypatch.setattr(sys, "argv", ["main.py", "--retry-uploads"])
+    assert await main.main() == expected

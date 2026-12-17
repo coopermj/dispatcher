@@ -53,7 +53,8 @@ def entry_is_stale(entry, days, now=None):
 class TrackingManager:
     """Manages email processing tracking and duplicate detection"""
 
-    def __init__(self, tracking_file=None):
+    def __init__(self, tracking_file=None, *, read_only=False):
+        self.read_only = read_only
         # Default to the shared website tracking file; the email pipeline passes
         # its own path so the two pipelines keep separate tracking state.
         self.tracking_file = tracking_file if tracking_file is not None else TRACKING_FILE
@@ -89,6 +90,8 @@ class TrackingManager:
 
     def save_tracking_data(self):
         """Save processed email tracking data"""
+        if self.read_only:
+            raise RuntimeError("Cannot write through a read-only tracking manager")
         try:
             with open(self.tracking_file, 'w') as f:
                 json.dump(self.processed_emails, f, indent=2)
@@ -212,6 +215,12 @@ class TrackingManager:
         if not processed_info:
             return False
 
+        if processed_info.get('web_duplicate'):
+            # Recheck the original article, in case a pending web PDF disappeared.
+            urls = TrackingManager(TRACKING_FILE, read_only=True).get_processed_urls()
+            return any(normalize_article_url(processed_info.get(k)) in urls
+                       for k in ('resolved_url', 'read_online_url'))
+
         # Permanently expired — treat as processed, never re-gather or re-send
         if processed_info.get('remarkable_expired'):
             return True
@@ -232,6 +241,8 @@ class TrackingManager:
         # PDF is gone and was never uploaded. Recent: re-gather (regenerate +
         # upload is the right recovery). Older than the prune window: not worth
         # it — mark expired so it's never re-gathered and nothing depends on the file.
+        if self.read_only:
+            return entry_is_stale(processed_info, PRUNE_NEWS_DAYS)
         if entry_is_stale(processed_info, PRUNE_NEWS_DAYS):
             print(f"🧹 PDF missing, never uploaded, older than {PRUNE_NEWS_DAYS}d — marking expired: {pdf_path}")
             processed_info['remarkable_expired'] = True
@@ -242,6 +253,19 @@ class TrackingManager:
         del self.processed_emails[fingerprint]
         self.save_tracking_data()
         return False
+
+    def mark_web_duplicate(self, email_data):
+        """Remember the redirect without claiming another PDF or device upload."""
+        fingerprint = self.get_email_fingerprint(email_data)
+        self.processed_emails[fingerprint] = {
+            'subject': email_data['subject'],
+            'processed_date': datetime.now().isoformat(),
+            'resolved_url': email_data.get('resolved_url', ''),
+            'read_online_url': email_data['read_online_url'],
+            'web_duplicate': True,
+            'success': True,
+        }
+        self.save_tracking_data()
 
     def mark_email_processed(self, email_data, pdf_path, remarkable_uploaded=False, success=True):
         """Mark an email as processed and store metadata (only if successful)"""
@@ -300,7 +324,7 @@ class TrackingManager:
 
         # Sort by processed_date (most recent first)
         sorted_emails = sorted(
-            self.processed_emails.values(),
+            (entry for entry in self.processed_emails.values() if not entry.get('web_duplicate')),
             key=lambda x: x.get('processed_date', ''),
             reverse=True
         )
@@ -367,7 +391,7 @@ class TrackingManager:
         # Only count successful conversions
         successful_emails = [
             email for email in self.processed_emails.values()
-            if email.get('success', False)
+            if email.get('success', False) and not email.get('web_duplicate')
         ]
 
         total = len(successful_emails)

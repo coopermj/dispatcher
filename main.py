@@ -50,8 +50,7 @@ async def _run_email_pipeline():
     print("📧 Starting email converter...")
     print("=" * 65)
     try:
-        await run_email_converter()
-        return True
+        return await run_email_converter()
     except Exception as e:
         print(f"⚠️ Email converter failed: {e}")
         print(f"🔧 DEBUG: {traceback.format_exc()}")
@@ -371,7 +370,7 @@ class DispatchConverter:
 
             alert_on_failures(self.failures,
                               run_label=f"{self.processing_mode} pipeline")
-            return True
+            return not self.failures
 
         except Exception as e:
             print(f"❌ Error during processing: {e}")
@@ -445,6 +444,7 @@ class DispatchConverter:
         for i, result in enumerate(results):
             if isinstance(result, Exception):
                 print(f"❌ Error processing item {i+1}: {result}")
+                record_failure(self.failures, "conversion", f"item #{i+1}", str(result))
 
     async def process_single_item_parallel(self, content_data, index, force_reprocess: bool = False, effective_mode: str = None):
         """Process a single item using a dedicated browser page (for parallel operations)"""
@@ -544,7 +544,9 @@ class DispatchConverter:
 
             # Upload to ReMarkable if enabled
             remarkable_uploaded = False
-            if self.stats['remarkable_enabled'] and self.remarkable_manager.is_available():
+            if self.stats['remarkable_enabled'] and not self.remarkable_manager.is_available():
+                record_failure(self.failures, "upload", pdf_filename.name, "rmapi unavailable")
+            elif self.stats['remarkable_enabled']:
                 # rmapi is a blocking subprocess (minutes for big PDFs): keep it off the
                 # event loop so the other concurrent conversions keep moving.
                 upload_success = await asyncio.to_thread(
@@ -670,10 +672,12 @@ class DispatchConverter:
                 return None
             if max_age_days is not None and entry_is_stale(entry, max_age_days):
                 return None
-            pdf_path = Path(entry.get('pdf_path', ''))
+            if not entry.get('pdf_path'):
+                return None
+            pdf_path = Path(entry['pdf_path'])
             if not pdf_path.is_absolute():
                 pdf_path = project_root / pdf_path
-            return pdf_path if pdf_path.exists() else None
+            return pdf_path if pdf_path.is_file() else None
 
         def budget_left():
             return max_items is None or retried < max_items
@@ -749,8 +753,11 @@ async def main():
 
         # --retry-uploads mode: upload PDFs that failed to reach reMarkable
         if args.retry_uploads:
-            converter.retry_failed_uploads()
-            return 0
+            if not converter.remarkable_manager.is_available():
+                print("❌ reMarkable is unavailable")
+                return 1
+            retried, succeeded = converter.retry_failed_uploads()
+            return 0 if succeeded == retried else 1
 
         # Print startup banner
         converter.print_startup_banner()
@@ -766,6 +773,7 @@ async def main():
             finally:
                 await converter.cleanup()
             alert_on_failures(converter.failures, run_label="url pipeline")
+            ok = ok and not converter.failures
             # Preserve prior behavior: the email converter still runs after a --url job.
             if not args.skip_email:
                 ok = await _run_email_pipeline() and ok

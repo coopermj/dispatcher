@@ -10,7 +10,7 @@ from urllib.parse import urljoin, urlparse
 from bs4 import BeautifulSoup
 from pathlib import Path
 
-from modules.link_queue import LinkQueue, normalize_url
+from modules.link_queue import LinkQueue
 from modules.blocked_detection import detect_block, placeholder_html
 
 from config.settings import (
@@ -114,14 +114,14 @@ class LinkProcessor:
             # Get page content and extract links
             content = await self._active_page.content()
             soup = BeautifulSoup(content, 'html.parser')
-            links = self.extract_links(soup, article_url)
+            main_url = self._active_page.url or article_url
+            links = self.extract_links(soup, main_url)
 
             # Set up a per-conversion temp directory for intermediate PDFs. Unique
             # per output filename so concurrent conversions can't clobber each
             # other's pages (the cause of cross-article content bleed).
             temp_dir = self._temp_dir_for(output_filename)
             temp_dir.mkdir(parents=True, exist_ok=True)
-            pdf_pages = []
 
             # *** CRITICAL FIX: Generate main article PDF FIRST, while still on the page ***
             # This must happen BEFORE any link following to avoid browser state corruption
@@ -178,13 +178,11 @@ class LinkProcessor:
             ), timeout=PDF_RENDER_TIMEOUT)
 
             # Check if PDF was created successfully
-            import os
             main_pdf_success = main_pdf.exists() and main_pdf.stat().st_size >= MIN_PDF_SIZE_BYTES
 
             if main_pdf_success and main_pdf.exists():
                 size = main_pdf.stat().st_size
                 print(f"  ✅ Main PDF created: {main_pdf.name} ({size} bytes)")
-                pdf_pages.append(str(main_pdf))
             else:
                 print(f"  ❌ Failed to create main PDF - falling back to single page mode")
                 return await self.browser_manager.convert_url_to_pdf_with_page(
@@ -215,12 +213,17 @@ class LinkProcessor:
 
             # Step 4: Merge main + linked sections with nested bookmarks and
             # internal link rewriting
-            sections = [{'url': article_url, 'title': 'Main Article',
+            sections = [{'url': article_url, 'resolved_url': main_url, 'title': 'Main Article',
                          'pdf': str(main_pdf), 'depth': 0,
                          'parent_url': None, 'blocked': None}]
             sections.extend(linked_sections)
 
-            success = await self.merge_sections(sections, output_filename)
+            try:
+                success = await self.merge_sections(sections, output_filename)
+            except Exception as exc:
+                # A fallback upload would permanently block a repaired copy.
+                print(f"❌ Failed to assemble linked PDF: {exc}")
+                return False
 
             if success and Path(output_filename).exists():
                 final_size = Path(output_filename).stat().st_size
@@ -229,30 +232,10 @@ class LinkProcessor:
                 self.link_to_page_map = {s['url']: s['start_page'] + 1
                                          for s in sections if 'start_page' in s}
             else:
-                print(f"❌ Merge failed, using main article only")
-                shutil.copy(str(main_pdf), output_filename)
-                self.link_to_page_map = {article_url: 1}
-                success = True
-
-            pdf_pages = [s['pdf'] for s in sections]
-
-            # Cleanup temp files and this conversion's temp subdirectory
-            for pdf_file in pdf_pages:
-                try:
-                    Path(pdf_file).unlink(missing_ok=True)
-                except Exception:
-                    pass
-            try:
-                shutil.rmtree(temp_dir, ignore_errors=True)
-            except Exception:
-                pass
-
-            if success:
-                print(f"✅ Generated multi-page PDF with {len(pdf_pages)} pages")
-                return True
-            else:
-                print("❌ Failed to create PDF")
+                print("❌ Failed to merge captured articles")
                 return False
+
+            return True
 
         except Exception as e:
             print(f"❌ Error processing article with links: {e}")
@@ -271,30 +254,13 @@ class LinkProcessor:
             self._owns_page = False
 
     async def test_merge_availability(self):
-        """Test if PDF merging tools are available"""
+        """The merge and navigation writer both require PyPDF2."""
         try:
-            # Test PyPDF2
-            try:
-                from PyPDF2 import PdfMerger
-                return True
-            except ImportError:
-                pass
-            
-            # Test pdfunite
-            try:
-                import subprocess
-                result = subprocess.run(['pdfunite', '--help'], 
-                                      capture_output=True, timeout=5)
-                if result.returncode == 0:
-                    return True
-            except Exception:
-                pass
-            
+            from modules.pdf_navigation import add_navigation
+            return True
+        except ImportError:
             return False
-            
-        except Exception as e:
-            return False
-    
+
     # Class/id substrings marking regions whose links are NOT in-text citations:
     # related/recommended widgets, comment threads, navigation, footers, etc.
     # Following these turned single articles into 80-page multi-article PDFs.
@@ -328,6 +294,9 @@ class LinkProcessor:
 
     def extract_links(self, soup, base_url):
         """Extract relevant article links from a page"""
+        base = soup.find('base', href=True)
+        if base:
+            base_url = urljoin(base_url, base['href'])
         all_links = []
         relevant_links = []
         
@@ -716,7 +685,7 @@ class LinkProcessor:
                 # Extract child links for the next BFS level while the DOM is live
                 content = await page.content()
                 soup = BeautifulSoup(content, 'html.parser')
-                child_links = self.extract_links(soup, target.url)
+                child_links = self.extract_links(soup, page.url or target.url)
 
             await self.browser_manager.remove_header_elements_from_page(page)
             # Some sites (e.g. CNN) scroll content in an inner wrapper and set
@@ -746,6 +715,7 @@ class LinkProcessor:
               f"{' (placeholder)' if reason else ''}")
         return {
             'url': target.url,
+            'resolved_url': page.url if not reason else None,
             'title': title,
             'pdf': str(pdf_path),
             'depth': target.depth,
@@ -791,120 +761,44 @@ class LinkProcessor:
         return filename[:50]  # Limit length
 
     async def merge_sections(self, sections, output_filename):
-        """Merge section PDFs in order, record each section's start page,
-        then add the nested outline and internal links."""
-        try:
-            from PyPDF2 import PdfMerger, PdfReader
-        except ImportError:
-            print("❌ PyPDF2 not available — cannot merge")
-            return False
+        """Merge and navigate in one pass. Publish only the completed file."""
+        from PyPDF2 import PdfReader, PdfWriter
+        from modules.pdf_navigation import add_navigation, append_section
 
-        merger = PdfMerger()
-        start_page = 0
+        writer = PdfWriter()
         merged = []
         for section in sections:
-            pdf_file = section['pdf']
-            if not Path(pdf_file).exists():
-                print(f"  ⚠️ Skipping missing file: {pdf_file}")
-                continue
+            path = Path(section['pdf'])
             try:
-                num_pages = len(PdfReader(pdf_file).pages)
-                merger.append(pdf_file)
-                section['start_page'] = start_page
-                start_page += num_pages
-                merged.append(section)
-                print(f"  ✅ Added {Path(pdf_file).name} ({num_pages} pages)")
-            except Exception as e:
-                print(f"  ❌ Failed to add {Path(pdf_file).name}: {e}")
+                reader = PdfReader(path)
+                count = len(reader.pages)
+                if not count:
+                    raise ValueError("empty PDF")
+            except Exception as exc:
+                print(f"⚠️ Cannot read {path.name}: {exc}")
+                if section is sections[0]:
+                    return False
+                continue
+            section['start_page'] = len(writer.pages)
+            append_section(writer, reader)
+            merged.append(section)
+            print(f"  ✅ Added {path.name} ({count} pages)")
 
-        if not merged:
-            print("❌ No PDFs could be added to merger")
+        if len(merged) < 2:
             return False
-
-        with open(output_filename, 'wb') as f:
-            merger.write(f)
-        merger.close()
-
-        await self._add_internal_links(output_filename, merged)
-        return True
-
-    async def _add_internal_links(self, pdf_path, sections):
-        """Add a nested bookmark outline and rewrite URI link annotations
-        pointing at included sections as internal GoTo destinations."""
-        tmp_path = None
+        rewrites = add_navigation(writer, merged)
+        if not rewrites:
+            print("❌ No printed newsletter links matched the captured sections")
+            return False
+        tmp = Path(str(output_filename) + '.tmp')
         try:
-            from PyPDF2 import PdfReader, PdfWriter
-            from PyPDF2.generic import ArrayObject, NameObject, FloatObject
-
-            url_to_page = {normalize_url(s['url']): s['start_page']
-                           for s in sections if s.get('url')}
-
-            print(f"🔗 Building outline and internal links "
-                  f"({len(sections)} sections, {len(url_to_page)} target URLs)...")
-
-            reader = PdfReader(pdf_path)
-            writer = PdfWriter()
-            for page in reader.pages:
-                writer.add_page(page)
-
-            # Nested outline: each section's bookmark hangs under its parent's
-            # (level-1 pages under Main Article, level-2 under their level-1 page).
-            outline_items = {}
-            for s in sections:
-                parent = outline_items.get(normalize_url(s.get('parent_url') or ''))
-                item = writer.add_outline_item(s['title'], s['start_page'],
-                                               parent=parent)
-                outline_items[normalize_url(s['url'])] = item
-
-            rewrites = 0
-            for page in writer.pages:
-                if '/Annots' not in page:
-                    continue
-                for annot_ref in page['/Annots']:
-                    try:
-                        annot = annot_ref.get_object()
-                        if annot.get('/Subtype') != '/Link':
-                            continue
-                        action = annot.get('/A')
-                        if action is None:
-                            continue
-                        action = action.get_object()
-                        if action.get('/S') != '/URI':
-                            continue
-                        uri = str(action.get('/URI', ''))
-                        norm = normalize_url(uri)
-                        if norm not in url_to_page:
-                            continue
-                        target_idx = url_to_page[norm]
-                        if target_idx >= len(writer.pages):
-                            continue
-                        target_page = writer.pages[target_idx]
-                        target_height = float(target_page.mediabox.height)
-                        del annot[NameObject('/A')]
-                        annot[NameObject('/Dest')] = ArrayObject([
-                            target_page.indirect_reference,
-                            NameObject('/FitH'),
-                            FloatObject(target_height)
-                        ])
-                        rewrites += 1
-                    except Exception:
-                        continue
-
-            import os
-            tmp_path = str(pdf_path) + '.tmp'
-            with open(tmp_path, 'wb') as f:
+            with tmp.open('wb') as f:
                 writer.write(f)
-            os.replace(tmp_path, pdf_path)
-
-            print(f"✅ Rewrote {rewrites} in-text links as internal navigation; "
-                  f"{len(sections)} bookmarked sections")
-
-        except Exception as e:
-            print(f"⚠️ Could not add outline/internal links: {e}")
-            import traceback
-            traceback.print_exc()
-            if tmp_path:
-                Path(tmp_path).unlink(missing_ok=True)
+            tmp.replace(output_filename)
+        finally:
+            tmp.unlink(missing_ok=True)
+        print(f"✅ Rewrote {rewrites} newsletter links, bookmarked {len(merged)} sections")
+        return True
 
     def get_processing_summary(self):
         """Get a summary of link processing"""

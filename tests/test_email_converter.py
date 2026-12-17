@@ -149,3 +149,29 @@ async def test_email_conversion_uses_and_records_the_resolved_url(mock_email_con
     assert c._test_email_data["resolved_url"] == ARTICLE
     c.browser_manager.convert_url_to_pdf_with_page.assert_called_once()
     assert c.browser_manager.convert_url_to_pdf_with_page.call_args.args[0] == ARTICLE
+
+
+async def test_web_duplicate_survives_reload_and_does_not_trigger_watcher(
+        mock_email_converter, tmp_path, monkeypatch):
+    from check_new_emails import find_unprocessed
+    from modules.tracking import TrackingManager, normalize_article_url
+    c = mock_email_converter
+    web_path = tmp_path / "web.json"
+    monkeypatch.setattr("modules.tracking.TRACKING_FILE", web_path)
+    web = TrackingManager(web_path)
+    web.processed_emails["web"] = {"success": True, "read_online_url": ARTICLE,
+                                   "remarkable_uploaded": True}
+    web.save_tracking_data()
+    email_path = tmp_path / "emails.json"
+    c.tracking_manager = TrackingManager(email_path)
+    c.browser_manager.resolve_final_url = AsyncMock(return_value=ARTICLE + "?utm_source=email")
+    c.web_processed_urls = {normalize_article_url(ARTICLE)}
+    assert find_unprocessed(c.email_handler, c.tracking_manager)
+    await _run(c, tmp_path)
+    reload = TrackingManager(email_path, read_only=True)
+    assert find_unprocessed(c.email_handler, reload) == []
+    assert not reload.get_processed_info(c._test_email_data).get("remarkable_uploaded")
+    assert not reload.get_processed_urls()
+    assert reload.get_processing_stats()['failed_uploads'] == 0
+    web_path.write_text("{}")
+    assert find_unprocessed(c.email_handler, reload)

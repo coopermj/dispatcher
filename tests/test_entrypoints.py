@@ -126,7 +126,7 @@ def test_run_pipeline_pings_start_then_success_or_fail():
     main_at = body.index('"$PY" main.py')
     assert body.index("hc_ping start") < main_at, "start ping must precede the run"
     assert body.index("hc_ping success") > main_at
-    assert body.index("hc_ping fail") > main_at
+    assert body.index("hc_ping fail", main_at) > main_at
     assert "HEALTHCHECK_URL" in body
 
 
@@ -184,16 +184,41 @@ def test_refresh_tokens_mac_no_longer_ships_an_atlantic_jar():
     assert "atlantic_cookies.json" not in body
 
 
-def test_run_pipeline_if_new_mail_defers_quietly_then_probes_the_mailbox():
-    """`run_pipeline.sh --if-new-mail` is the weekday-morning watcher (cron every
-    10 min, 07:00–09:50). It must (1) exit silently — no collision alert — when a
-    run already holds the lock, (2) ask check_new_emails.py whether anything is
-    new and exit silently if not, and only then (3) take the lock and run as a
-    normal slot."""
-    body = (ROOT / "run_pipeline.sh").read_text()
-    assert "--if-new-mail" in body
-    i_probe_lock = body.index('flock -n "$LOCK" true')
-    i_check = body.index('check_new_emails.py')
-    i_take_lock = body.index('exec 9>"$LOCK"')
-    assert i_probe_lock < i_check < i_take_lock, "defer on held lock, probe mail, then take the lock"
-    assert "collision_alert" not in body[i_probe_lock:i_check], "a held lock is expected here, not an alert"
+def test_watcher_lock_probe_and_monitoring(tmp_path):
+    """Run the real shell branches with stand-ins for Linux tools and Gmail."""
+    wrapper = tmp_path / 'wrapper.sh'
+    wrapper.write_text((ROOT / 'run_pipeline.sh').read_text().replace(
+        '/tmp/dispatchweb.run.lock', str(tmp_path / 'lock')))
+    def stub(name, body):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/bash\n" + body)
+        path.chmod(0o755)
+    stub("flock", 'echo "lock $*" >> events; exit "$LOCK_RESULT"')
+    stub("pgrep", 'exit 1')
+    stub("curl", 'echo "ping ${!#}" >> events')
+    stub("timeout", 'echo "timeout $2" >> events; shift 2; "$@"')
+    stub(".venv/bin/python", """
+        case "$1" in
+          -c) echo https://hc.example ;;
+          check_new_emails.py) echo "probe $2" >> events; exit "$PROBE_RESULT" ;;
+          main.py) echo run >> events ;;
+          *) echo alert >> events ;;
+        esac
+    """)
+    def run(probe, locked=0):
+        events = tmp_path / "events"
+        events.write_text("")
+        r = subprocess.run(["bash", str(wrapper), "--if-new-mail"], capture_output=True,
+                           env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}",
+                                "PROBE_RESULT": str(probe), "LOCK_RESULT": str(locked),
+                                "RUN_TIMEOUT": "4h"})
+        return r.returncode, events.read_text().splitlines()
+
+    check = ["lock -n 9", "timeout 90s", "probe --watch"]
+    assert run(0, locked=1) == (0, ["lock -n 9"])
+    assert run(3) == (0, check)
+    for failure in (1, 2, 124, 127):
+        assert run(failure) == (failure, check + ["ping https://hc.example/fail"])
+    assert run(0) == (0, check + ["ping https://hc.example/start", "timeout 4h",
+                                  "run", "ping https://hc.example"])

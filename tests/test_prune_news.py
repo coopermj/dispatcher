@@ -231,7 +231,8 @@ def _fake_playwright_cache(tmp_path):
               "chromium-1200", "chromium_headless_shell-1200", "ffmpeg-1009",
               ".links"):
         (cache / d).mkdir(parents=True)
-        (cache / d / "payload").write_bytes(b"x" * 10)
+        if d != ".links":
+            (cache / d / "payload").write_bytes(b"x" * 10)
     manifest = tmp_path / "browsers.json"
     manifest.write_text(json.dumps({"browsers": [
         {"name": "chromium", "revision": "1234", "installByDefault": True},
@@ -276,3 +277,35 @@ def test_playwright_prune_ignores_foreign_dirs(tmp_path):
 
     assert "my-notes" not in removed
     assert (cache / "my-notes").is_dir() and (cache / "README").exists()
+
+
+def test_playwright_prune_respects_other_users_of_cache_and_overrides(tmp_path):
+    from prune_news import run_playwright_prune
+    cache, manifest = _fake_playwright_cache(tmp_path)
+    (cache / "reports-2026").mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    (cache / ".links" / "second-package").write_text(str(other))
+    (other / "browsers.json").write_text(json.dumps({"browsers": [
+        {"name": "chromium", "revision": "1200"},
+        {"name": "ffmpeg", "revision": "1011", "revisionOverrides": {"mac12": "1009"}},
+    ]}))
+    assert run_playwright_prune(cache, manifest) == ["chromium_headless_shell-1200"]
+    assert (cache / "reports-2026").is_dir()
+
+
+def test_playwright_prune_fails_closed_on_broken_registration(tmp_path):
+    from prune_news import run_playwright_prune
+    cache, manifest = _fake_playwright_cache(tmp_path)
+    (cache / ".links" / "second-package").write_text(str(tmp_path))
+    manifest2 = tmp_path / "second.json"
+    manifest.rename(manifest2)
+    assert run_playwright_prune(cache, manifest2) == []
+
+
+def test_playwright_package_local_mode_skips_shared_cache(tmp_path, monkeypatch):
+    from prune_news import run_playwright_prune
+    cache, manifest = _fake_playwright_cache(tmp_path)
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", "0")
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    assert run_playwright_prune(browsers_json=manifest) == []

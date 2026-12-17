@@ -71,7 +71,8 @@ class DispatchPersistentConverter:
         self.tracking_manager.print_tracking_summary()
         self.tracking_manager.cleanup_tracking_data()
 
-        if upload_to_remarkable and not self.remarkable_manager.is_available():
+        upload_unavailable = upload_to_remarkable and not self.remarkable_manager.is_available()
+        if upload_unavailable:
             print("⚠️ ReMarkable upload disabled due to rmapi issues")
             upload_to_remarkable = False
 
@@ -133,10 +134,12 @@ class DispatchPersistentConverter:
 
                 email_msg = self.email_handler.get_message_content(message['id'])
                 if not email_msg:
+                    record_failure(self.failures, "scan", message['id'], "Gmail message read failed")
                     continue
 
                 email_data = self.email_handler.extract_email_data(email_msg)
                 if not email_data:
+                    record_failure(self.failures, "scan", message['id'], "Gmail message parsing failed")
                     continue
 
                 print(f"📧 Subject: {email_data['subject']}")
@@ -167,6 +170,7 @@ class DispatchPersistentConverter:
                 # Cross-pipeline dedup: skip if the website pipeline already did this URL
                 if not force_reprocess and (self.is_url_already_processed_by_web(article_url)
                                             or self.is_url_already_processed_by_web(read_online_url)):
+                    self.tracking_manager.mark_web_duplicate(email_data)
                     print("⏭️  SKIPPED - article already processed by web scanner (cross-dedup)")
                     skipped_count += 1
                     continue
@@ -214,6 +218,8 @@ class DispatchPersistentConverter:
 
                 # Upload through the dedup gate (skips if already on the device)
                 remarkable_uploaded = False
+                if upload_unavailable:
+                    record_failure(self.failures, "upload", Path(filename).name, "rmapi unavailable")
                 if upload_to_remarkable:
                     if self.remarkable_manager.upload_if_new(filename, email_data['subject']):
                         uploaded_count += 1
@@ -254,21 +260,23 @@ async def run_email_converter():
         upload_to_remarkable=DEFAULT_UPLOAD_TO_REMARKABLE,
         force_reprocess=DEFAULT_FORCE_REPROCESS,
     )
+    return not converter.failures
 
 
 async def main():
     try:
-        await run_email_converter()
+        return 0 if await run_email_converter() else 2
     except Exception as e:
         print(f"❌ ERROR: {e}")
         print(f"🔧 DEBUG: {traceback.format_exc()}")
+        return 1
 
 
 if __name__ == "__main__":
     print("🚀 THE DISPATCH EMAIL CONVERTER + REMARKABLE UPLOAD")
     print("=" * 65)
     try:
-        asyncio.run(main())
+        raise SystemExit(asyncio.run(main()))
     except KeyboardInterrupt:
         print("\n👋 Goodbye!")
     except Exception as e:

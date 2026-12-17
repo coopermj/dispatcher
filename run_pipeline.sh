@@ -58,27 +58,40 @@ send_email_alert(
 PYEOF
 }
 
-# Watcher mode (cron every 10 min on weekday mornings): run only if a Dispatch
-# email arrived that we have not converted yet — the Morning Dispatch is late
-# some days and a fixed slot either misses it or runs for nothing. A run already
-# holding the lock is expected here (the 06:50 slot is often still going), so
-# defer quietly rather than sending a collision alert.
+# Both the probe and main.py can refresh the token. Hold the same lock
+# across both, including the transition from the probe to the full run.
+watch=false
 if [ "${1:-}" = "--if-new-mail" ]; then
-    flock -n "$LOCK" true 2>/dev/null || exit 0
-    "$PY" check_new_emails.py > check_new_emails.log 2>&1 || exit 0
-    echo "$(date '+%F %T') new mail -> running the pipeline" >> watch_mail.log
+    watch=true
+fi
+exec 9>"$LOCK" || exit 1
+flock -n 9
+lock_rc=$?
+if [ "$lock_rc" -ne 0 ]; then
+    [ "$lock_rc" -eq 1 ] || exit "$lock_rc"
+    $watch || collision_alert
+    exit 0
+fi
+# A manual invocation outside this wrapper holds no lock.
+if pgrep -f "python3? (\./)?main\.py" >/dev/null 2>&1; then
+    $watch || collision_alert
+    exit 0
 fi
 
-exec 9>"$LOCK"
-if ! flock -n 9; then
-    collision_alert
-    exit 0
-fi
-# Belt and suspenders: also catch runs started OUTSIDE this wrapper
-# (a manual ./main.py or .venv/bin/python main.py holds no lock).
-if pgrep -f "python3? (\./)?main\.py" >/dev/null 2>&1; then
-    collision_alert
-    exit 0
+if $watch; then
+    # Exit 3 is the only quiet result. Python also exits 1 for uncaught
+    # exceptions, including imports that fail before the probe can start.
+    timeout --kill-after=10 90s "$PY" check_new_emails.py --watch > check_new_emails.log 2>&1
+    probe_rc=$?
+    case "$probe_rc" in
+        0) echo "$(date '+%F %T') new mail -> running the pipeline" >> watch_mail.log ;;
+        3) exit 0 ;;
+        *)
+            echo "Mailbox check failed (exit $probe_rc), see check_new_emails.log" >&2
+            hc_ping fail
+            exit "$probe_rc"
+            ;;
+    esac
 fi
 
 # GNU coreutils timeout exists on the Linux box; macOS lacks it, so fall back

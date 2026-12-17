@@ -70,8 +70,10 @@ class AuthManager:
         # (timeouts, DNS, 5xx) vs "cookies expired" (site answered: not a member).
         self.dispatch_auth_failure = None
 
-    def authenticate_google(self):
+    def authenticate_google(self, *, interactive=None):
         """Authenticate with Google (for both Gmail and The Dispatch)"""
+        if interactive is None:
+            interactive = sys.stdin.isatty()
         print("🔐 Authenticating with Google...")
         creds = None
 
@@ -94,6 +96,9 @@ class AuthManager:
                     creds = None
 
             if not creds:
+                if not interactive:
+                    print("❌ Google token needs interactive reauthorization")
+                    return False
                 if not CREDENTIALS_FILE.exists():
                     print(f"❌ Please download Google OAuth credentials as '{CREDENTIALS_FILE}'")
                     return False
