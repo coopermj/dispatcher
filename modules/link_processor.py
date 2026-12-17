@@ -218,23 +218,13 @@ class LinkProcessor:
                          'parent_url': None, 'blocked': None}]
             sections.extend(linked_sections)
 
-            try:
-                success = await self.merge_sections(sections, output_filename)
-            except Exception as exc:
-                # A fallback upload would permanently block a repaired copy.
-                print(f"❌ Failed to assemble linked PDF: {exc}")
-                return False
-
-            if success and Path(output_filename).exists():
-                final_size = Path(output_filename).stat().st_size
-                print(f"✅ Final merged PDF: {final_size} bytes")
-                # Keep the summary map for get_processing_summary()
+            if await self.merge_sections(sections, output_filename):
                 self.link_to_page_map = {s['url']: s['start_page'] + 1
                                          for s in sections if 'start_page' in s}
             else:
-                print("❌ Failed to merge captured articles")
-                return False
-
+                print("⚠️ Merge unavailable, keeping the validated newsletter PDF")
+                shutil.copyfile(main_pdf, output_filename)
+                self.link_to_page_map = {article_url: 1}
             return True
 
         except Exception as e:
@@ -761,13 +751,33 @@ class LinkProcessor:
         return filename[:50]  # Limit length
 
     async def merge_sections(self, sections, output_filename):
-        """Merge and navigate in one pass. Publish only the completed file."""
+        """If navigation fails, rebuild from pristine inputs with original links."""
+        tmp = Path(str(output_filename) + '.tmp')
+        try:
+            for navigate in (True, False):
+                try:
+                    self._write_sections(sections, tmp, navigate=navigate)
+                    tmp.replace(output_filename)
+                    return True
+                except Exception as exc:
+                    if navigate:
+                        print(f"⚠️ Navigation failed ({exc}), retrying with original links")
+                    else:
+                        print(f"⚠️ Plain PDF merge failed: {exc}")
+            return False
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    @staticmethod
+    def _write_sections(sections, output, *, navigate):
         from PyPDF2 import PdfReader, PdfWriter
-        from modules.pdf_navigation import add_navigation, append_section
+        if navigate:
+            from modules.pdf_navigation import add_navigation, append_section
 
         writer = PdfWriter()
         merged = []
         for section in sections:
+            section.pop('start_page', None)
             path = Path(section['pdf'])
             try:
                 reader = PdfReader(path)
@@ -777,28 +787,27 @@ class LinkProcessor:
             except Exception as exc:
                 print(f"⚠️ Cannot read {path.name}: {exc}")
                 if section is sections[0]:
-                    return False
+                    raise
                 continue
             section['start_page'] = len(writer.pages)
-            append_section(writer, reader)
+            if navigate:
+                append_section(writer, reader)
+            else:
+                for page in reader.pages:
+                    writer.add_page(page)
+                writer.reset_translation(reader)
             merged.append(section)
             print(f"  ✅ Added {path.name} ({count} pages)")
 
         if len(merged) < 2:
-            return False
-        rewrites = add_navigation(writer, merged)
-        if not rewrites:
-            print("❌ No printed newsletter links matched the captured sections")
-            return False
-        tmp = Path(str(output_filename) + '.tmp')
-        try:
-            with tmp.open('wb') as f:
-                writer.write(f)
-            tmp.replace(output_filename)
-        finally:
-            tmp.unlink(missing_ok=True)
-        print(f"✅ Rewrote {rewrites} newsletter links, bookmarked {len(merged)} sections")
-        return True
+            raise ValueError("no readable linked sections")
+        if navigate:
+            rewrites = add_navigation(writer, merged)
+            if not rewrites:
+                raise ValueError("no printed newsletter links matched the captured sections")
+            print(f"✅ Rewrote {rewrites} newsletter links, bookmarked {len(merged)} sections")
+        with output.open('wb') as f:
+            writer.write(f)
 
     def get_processing_summary(self):
         """Get a summary of link processing"""

@@ -1,4 +1,5 @@
 """Round-trip through the actual merge, inspecting the saved PDF page references."""
+from pathlib import Path
 from PyPDF2 import PdfReader, PdfWriter
 
 from modules.link_processor import LinkProcessor
@@ -127,10 +128,56 @@ async def test_named_anchors_are_local_to_each_captured_article(tmp_path):
     assert list(_links(reader, 3)) == [5, 1]
 
 
-async def test_unmatched_newsletter_does_not_publish_broken_navigation(tmp_path):
+async def test_unmatched_newsletter_keeps_merged_pdf_and_original_links(tmp_path):
     out = tmp_path / 'newsletter.pdf'
     out.write_bytes(b'old copy')
     sections = [_section(tmp_path, 'Main', MAIN, 1, [(0, EXTERNAL)], parent=None),
                 _section(tmp_path, 'First', ONE, 1, [(0, MAIN)])]
-    assert not await LinkProcessor(None).merge_sections(sections, out)
-    assert out.read_bytes() == b'old copy'
+    assert await LinkProcessor(None).merge_sections(sections, out)
+    pdf = PdfReader(out)
+    assert len(pdf.pages) == 2
+    assert list(_links(pdf, 0)) == [EXTERNAL]
+    assert list(_links(pdf, 1)) == [MAIN]
+
+
+async def test_partial_navigation_failure_rebuilds_from_originals(tmp_path, monkeypatch):
+    from modules import pdf_navigation
+    original = pdf_navigation.add_navigation
+
+    def fail_after_rewriting(writer, sections):
+        original(writer, sections)
+        raise RuntimeError('interrupted rewrite')
+
+    monkeypatch.setattr(pdf_navigation, 'add_navigation', fail_after_rewriting)
+    sections = [_section(tmp_path, 'Main', MAIN, 1, [(0, TWO)], parent=None),
+                _section(tmp_path, 'Second', TWO, 2)]
+    out = tmp_path / 'newsletter.pdf'
+    assert await LinkProcessor(None).merge_sections(sections, out)
+    pdf = PdfReader(out)
+    assert len(pdf.pages) == 3
+    assert list(_links(pdf, 0)) == [TWO]
+
+
+async def test_both_merges_fail_keeps_newsletter_for_upload(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from modules import link_processor as lp
+    monkeypatch.setattr(lp, 'DEBUG_DIR', tmp_path)
+    monkeypatch.setattr(lp, 'MIN_PDF_SIZE_BYTES', 1)
+    monkeypatch.setattr(lp, 'FOLLOW_ARTICLE_LINKS', True)
+    monkeypatch.setattr(lp.asyncio, 'sleep', AsyncMock())
+    source = _section(tmp_path, 'Main', MAIN, 2, [(0, TWO)], parent=None)
+    data = Path(source["pdf"]).read_bytes()
+    page = AsyncMock()
+    page.url = MAIN
+    page.content.return_value = f'<article><a href="{TWO}">Story</a></article>'
+    async def render(path, **kwargs):
+
+        Path(path).write_bytes(data)
+    page.pdf.side_effect = render
+    processor = LinkProcessor(AsyncMock())
+    processor.capture_linked_pages = AsyncMock(return_value=[
+        dict(pdf=str(tmp_path / 'missing.pdf'), url=TWO, blocked=None)])
+    out = tmp_path / 'newsletter.pdf'
+    assert await processor.process_article_with_links(MAIN, str(out), page=page)
+    assert out.read_bytes() == data
+    assert processor.link_to_page_map == {MAIN: 1}
